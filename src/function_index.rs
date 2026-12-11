@@ -987,7 +987,8 @@ pub enum Stored {
 
 /// Load the published index for a binary, if one exists and verifies.
 pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
-    let path = match index_path(root, binary_id, false) {
+    let idx_root = crate::overlay::effective_index_root(root, binary_id)?;
+    let path = match index_path(&idx_root, binary_id, false) {
         Ok(path) => path,
         // The object directory does not exist yet: nothing was imported.
         Err(_) => return Ok(Stored::Absent),
@@ -995,11 +996,11 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
     // Under the recompute policy the index of a store this installation
     // did not produce is treated as absent unless this process built it:
     // the caller discovers the functions from the input bytes again.
-    if !crate::store::trust::admits_named(root, TRUST_KIND, &path) {
+    if !crate::store::trust::admits_named(&idx_root, TRUST_KIND, &path) {
         return Ok(Stored::Absent);
     }
     let read = nav_file::read_with_admission(&path, MAGIC, MAX_INDEX_BYTES, |opened| {
-        crate::store::trust::admit_local_cached_file(root, &path, opened)
+        crate::store::trust::admit_local_cached_file(&idx_root, &path, opened)
     });
     let read = match read {
         Err(error) if error.is::<crate::store::trust::UnsafeLocalCache>() => {
@@ -1015,7 +1016,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             let image = Image::open(&snapshot).ok()?;
             image.function_symbols(MAX_SYMBOL_ROWS).ok()
         }) {
-            Ok(index) if obsolete_native_index(&path, &index.header) => Stored::Absent,
+            Ok(index) if obsolete_native_index(root, binary_id, &index.header) => Stored::Absent,
             // Built by a build of PR #35 that named the alias profile v15.
             Ok(index) if index.header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE => {
                 Stored::Absent
@@ -1033,11 +1034,11 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
     })
 }
 
-fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
-    let Some(directory) = path
-        .parent()
-        .filter(|_| header.profile == FUNCTION_INDEX_PROFILE)
-    else {
+fn obsolete_native_index(root: &Path, binary_id: &str, header: &FunctionIndexHeader) -> bool {
+    if header.profile != FUNCTION_INDEX_PROFILE {
+        return false;
+    }
+    let Ok(directory) = object_directory(root, binary_id, false) else {
         return false;
     };
     let input = directory.join("input.bin");
@@ -1679,7 +1680,11 @@ pub fn definitions_current(
 }
 
 fn publish(root: &Path, binary_id: &str, index: FunctionIndex) -> Result<FunctionIndex> {
-    let path = index_path(root, binary_id, true)?;
+    let idx_root = crate::overlay::effective_index_root(root, binary_id)?;
+    if idx_root != root {
+        crate::store::trust::prepare_scratch_root(&idx_root)?;
+    }
+    let path = index_path(&idx_root, binary_id, true)?;
     nav_file::publish_loaded(&path, &index.loaded)?;
     crate::store::trust::attest_named(TRUST_KIND, &path);
     Ok(index)

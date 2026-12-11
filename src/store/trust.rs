@@ -1281,7 +1281,7 @@ fn same_macos_directory(first: &File, second: &File) -> io::Result<bool> {
 /// its origin. A root this call creates, or finds empty and owned by the
 /// user, is registered `Local`: there is nothing in it to distrust. A root
 /// that already holds entries and has no registry entry stays `Unknown`.
-pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
+pub fn prepare_store_root(root: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let held = {
@@ -1360,7 +1360,8 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, format!("{error:#}")))?;
     #[cfg(target_os = "macos")]
     let admitted_root = admitted_macos_store_root(root, true)?;
-    if crate::capsule::owns_draft_store(root) {
+    if crate::capsule::owns_draft_store(root) || crate::overlay::is_scratch_root(root) {
+        crate::overlay::remember_scratch_root(root);
         declare_scratch(root, Origin::Local);
     } else if created {
         let _ = register_store(root, Origin::Local);
@@ -1422,6 +1423,50 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prepare an ephemeral session overlay root, recording its origin in memory
+/// without writing an entry to the persistent store registry.
+pub fn prepare_scratch_root(root: &Path) -> io::Result<()> {
+    crate::overlay::remember_scratch_root(root);
+    prepare_store_root(root)?;
+    if let Ok(canon) = root.canonicalize() {
+        crate::overlay::remember_scratch_root(&canon);
+    }
+    Ok(())
+}
+
+/// Release any held directory descriptor and in-memory origin entry for an
+/// ephemeral scratch root before deleting it from disk.
+pub fn forget_scratch_root(root: &Path) {
+    let canon = root.canonicalize().ok();
+    crate::overlay::forget_scratch_root_entry(root);
+    #[cfg(target_os = "macos")]
+    if let Ok(mut prepared) = PREPARED.lock()
+        && let Some(ref mut roots) = *prepared
+    {
+        roots.roots.remove(root);
+        if let Some(ref canon) = canon {
+            roots.roots.remove(canon);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(mut prepared) = PREPARED.lock()
+        && let Some(ref mut set) = *prepared
+    {
+        set.remove(root);
+        if let Some(ref canon) = canon {
+            set.remove(canon);
+        }
+    }
+    if let Ok(mut roots) = ROOTS.lock()
+        && let Some(ref mut roots) = *roots
+    {
+        roots.remove(root);
+        if let Some(ref canon) = canon {
+            roots.remove(canon);
+        }
+    }
 }
 
 #[cfg(windows)]

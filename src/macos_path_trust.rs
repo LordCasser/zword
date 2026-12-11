@@ -417,23 +417,35 @@ pub fn admit_original_path(
             }
         }
         let is_leaf = index + 1 == components.len();
-        if metadata.file_type().is_symlink() {
-            let target = fs::canonicalize(&current)?;
-            let kind = if is_leaf {
-                leaf_kind
-            } else {
-                ObjectKind::MutationProtectedDirectory
-            };
-            let resolved = admit_open_path(&target, kind)?;
-            parent = Some(resolved.metadata()?);
+        let target_path;
+        let inspect_path: &Path = if metadata.file_type().is_symlink() {
+            target_path = fs::canonicalize(&current)?;
+            &target_path
         } else {
-            let kind = if is_leaf {
-                leaf_kind
-            } else {
-                ObjectKind::MutationProtectedDirectory
-            };
-            let opened = admit_open_path(&current, kind)?;
+            &current
+        };
+        if is_leaf {
+            let opened = admit_open_path(inspect_path, leaf_kind)?;
             parent = Some(opened.metadata()?);
+        } else {
+            match admit_open_path(inspect_path, ObjectKind::MutationProtectedDirectory) {
+                Ok(opened) => {
+                    parent = Some(opened.metadata()?);
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                    // macOS Seatbelt sandboxes commonly allow `lstat`/`stat` and
+                    // traversal on intermediate system/user ancestors (`/Users`,
+                    // `/private`) while blocking `open(O_DIRECTORY)` with EPERM.
+                    // Ownership and non-writable/sticky mode were verified above,
+                    // and the leaf still undergoes full fd, mount, and ACL checks.
+                    let resolved = fs::metadata(inspect_path)?;
+                    if resolved.uid() != uid && resolved.uid() != 0 {
+                        return Err(rejected("trusted path has an untrusted owner"));
+                    }
+                    parent = Some(resolved);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())

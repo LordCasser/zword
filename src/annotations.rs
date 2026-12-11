@@ -984,6 +984,15 @@ fn now_ms() -> u64 {
 /// The directory of a binary's annotation set. `Ok(None)` when the set does
 /// not exist and `create` is false.
 fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBuf>> {
+    set_directory_in(root, root, binary_id, create)
+}
+
+fn set_directory_in(
+    storage_root: &Path,
+    object_root: &Path,
+    binary_id: &str,
+    create: bool,
+) -> Result<Option<PathBuf>> {
     store::validate_binary_id(binary_id)?;
     let binary_id = binary_id.to_ascii_lowercase();
     let names = [
@@ -993,7 +1002,7 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
         "annotations",
         "v1",
     ];
-    let mut requested = root.to_owned();
+    let mut requested = storage_root.to_owned();
     for name in names.iter().copied() {
         requested.push(name);
     }
@@ -1010,11 +1019,11 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
             false,
         )
         .with_context(|| macos_path_trust::refusal("annotation set directory", &requested))?;
-        let directory = store::store_directory(root, &names, false)?;
+        let directory = store::store_directory(storage_root, &names, false)?;
         #[cfg(windows)]
         {
-            store::trust::admit_local_cached_directory(root, &directory)?;
-            store::trust::admit_local_cached_directory(root, &directory.join("log"))?;
+            store::trust::admit_local_cached_directory(storage_root, &directory)?;
+            store::trust::admit_local_cached_directory(storage_root, &directory.join("log"))?;
         }
         #[cfg(target_os = "macos")]
         let directory = admitted_set_directory(directory)?;
@@ -1027,12 +1036,12 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
         true,
     )
     .with_context(|| macos_path_trust::refusal("annotation set directory", &requested))?;
-    // Annotations belong to a binary of this store.
-    let object = store::object_directory(root, &binary_id, false)
+    // Annotations belong to a binary of the backing object store.
+    let object = store::object_directory(object_root, &binary_id, false)
         .ok()
         .with_context(|| format!("binary {binary_id} is not in this store: import it first"))?;
     ensure!(object.is_dir(), "binary {binary_id} is not in this store");
-    let directory = store::store_directory(root, &names, true)?;
+    let directory = store::store_directory(storage_root, &names, true)?;
     #[cfg(target_os = "macos")]
     let directory = admitted_set_directory(directory)?;
     #[cfg(target_os = "macos")]
@@ -1049,11 +1058,30 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
             Err(error) => return Err(error).context("creating the annotation set"),
         }
         #[cfg(windows)]
-        store::ensure_store_directory(root, &directory.join(child))?;
+        store::ensure_store_directory(storage_root, &directory.join(child))?;
         #[cfg(target_os = "macos")]
         let _child_handle = private_annotation_directory(&directory.join(child))?;
     }
     Ok(Some(directory))
+}
+
+pub(crate) fn has_set_in(storage_root: &Path, binary_id: &str) -> Result<bool> {
+    store::validate_binary_id(binary_id)?;
+    let binary_id = binary_id.to_ascii_lowercase();
+    let mut requested = storage_root.to_owned();
+    for name in ["objects", &binary_id[..2], &binary_id, "annotations", "v1"] {
+        requested.push(name);
+    }
+    Ok(fs::symlink_metadata(&requested).is_ok())
+}
+
+pub(crate) fn forget_root(storage_root: &Path) {
+    let canon = storage_root.canonicalize().ok();
+    if let Ok(mut map) = cache().lock() {
+        map.retain(|(root, _), _| {
+            root != storage_root && canon.as_ref().is_none_or(|resolved| root != resolved)
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1397,6 +1425,17 @@ fn parse_revision(bytes: &[u8], binary_id: &str, revision: u64) -> Result<Revisi
 
 /// Read one revision of the log. `Ok(None)` when it was never published.
 pub fn read_revision(root: &Path, binary_id: &str, revision: u64) -> Result<Option<Revision>> {
+    if let Some(ov) = crate::overlay::overlay_for(root)
+        && let Some(ov_dir) = set_directory_in(&ov, root, binary_id, false)?
+    {
+        if let Some(found) = read_log(&ov_dir, binary_id, revision)? {
+            return Ok(Some(found));
+        }
+        let current = load_from_storage(&ov, root, binary_id)?;
+        if revision > current.revision() {
+            return Ok(None);
+        }
+    }
     let Some(directory) = set_directory(root, binary_id, false)? else {
         return Ok(None);
     };
@@ -1588,14 +1627,28 @@ fn remember(root: &Path, binary_id: &str, set: &Arc<AnnotationSet>) {
 /// an empty set at revision 0. A set this process loaded before is checked
 /// with one file lookup and extended by the revisions published since.
 pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
+    if let Some(ov) = crate::overlay::overlay_for(root) {
+        let lowered = binary_id.to_ascii_lowercase();
+        if cached(&ov, &lowered).is_some() || has_set_in(&ov, &lowered)? {
+            return load_from_storage(&ov, root, &lowered);
+        }
+    }
+    load_from_storage(root, root, binary_id)
+}
+
+fn load_from_storage(
+    storage_root: &Path,
+    object_root: &Path,
+    binary_id: &str,
+) -> Result<Arc<AnnotationSet>> {
     let binary_id = binary_id.to_ascii_lowercase();
     // A set this process holds is current when its directory is still a
     // directory and the next revision is not published: two lookups. Any
     // other state (and every read of a file) goes through the checked
     // directory walk below.
-    if let Some(known) = cached(root, &binary_id) {
+    if let Some(known) = cached(storage_root, &binary_id) {
         store::validate_binary_id(&binary_id)?;
-        let mut path = root.to_owned();
+        let mut path = storage_root.to_owned();
         for name in ["objects", &binary_id[..2], &binary_id, "annotations", "v1"] {
             path.push(name);
         }
@@ -1605,17 +1658,17 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
         {
             #[cfg(windows)]
-            admit_cached_set(root, &path, known.revision)?;
+            admit_cached_set(storage_root, &path, known.revision)?;
             return Ok(known);
         }
     }
-    let Some(directory) = set_directory(root, &binary_id, false)? else {
+    let Some(directory) = set_directory_in(storage_root, object_root, &binary_id, false)? else {
         return Ok(empty());
     };
-    let set = match cached(root, &binary_id) {
+    let set = match cached(storage_root, &binary_id) {
         Some(known) => {
             #[cfg(windows)]
-            admit_cached_set(root, &directory, known.revision)?;
+            admit_cached_set(storage_root, &directory, known.revision)?;
             match read_log(&directory, &binary_id, known.revision + 1)? {
                 None => return Ok(known),
                 Some(revision) => {
@@ -1629,7 +1682,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
         None => load_from_disk(&directory, &binary_id)?,
     };
     let set = Arc::new(set);
-    remember(root, &binary_id, &set);
+    remember(storage_root, &binary_id, &set);
     Ok(set)
 }
 
@@ -2009,6 +2062,30 @@ fn write_snapshot(directory: &Path, binary_id: &str, set: &AnnotationSet) {
     }
 }
 
+fn seed_snapshot(directory: &Path, binary_id: &str, set: &AnnotationSet) -> Result<()> {
+    let stored = StoredSnapshot {
+        format: SNAPSHOT_FORMAT.to_owned(),
+        version: FORMAT_VERSION,
+        binary_id: binary_id.to_owned(),
+        revision: set.revision,
+        entries: set
+            .iter()
+            .map(|(kind, key, entry)| StoredEntry {
+                kind: kind.to_owned(),
+                key: key.to_owned(),
+                entry: entry.clone(),
+            })
+            .collect(),
+    };
+    let body = serde_json::to_vec(&stored)?;
+    let _ = publish(
+        directory,
+        &snapshot_path(directory, set.revision),
+        &framed(&body),
+    )?;
+    Ok(())
+}
+
 /// Apply a batch of edits as one revision: all of them or none. Safe to
 /// call from several threads and processes on one store at once.
 pub fn apply(
@@ -2035,6 +2112,7 @@ pub fn apply_at(
         edits.len() <= MAX_ENTRIES,
         "a batch holds at most {MAX_ENTRIES} edits"
     );
+    let overlay_root = crate::overlay::overlay_for(root);
     let mut directory = None;
     for _ in 0..MAX_PUBLISH_ATTEMPTS {
         let current = load(root, &binary_id)?;
@@ -2078,9 +2156,21 @@ pub fn apply_at(
         );
         let directory = match &directory {
             Some(directory) => directory,
-            None => directory.insert(
-                set_directory(root, &binary_id, true)?.context("creating the annotation set")?,
-            ),
+            None => {
+                let created = if let Some(ref ov) = overlay_root {
+                    store::trust::prepare_scratch_root(ov)?;
+                    let existed = set_directory_in(ov, root, &binary_id, false)?.is_some();
+                    let dir = set_directory_in(ov, root, &binary_id, true)?
+                        .context("creating the overlay annotation set")?;
+                    if !existed && current.revision > 0 {
+                        seed_snapshot(&dir, &binary_id, &current)?;
+                    }
+                    dir
+                } else {
+                    set_directory(root, &binary_id, true)?.context("creating the annotation set")?
+                };
+                directory.insert(created)
+            }
         };
         // Framed in place: a large revision is not copied.
         let mut body = body;
@@ -2093,7 +2183,8 @@ pub fn apply_at(
             continue;
         }
         let next = Arc::new(staged.next);
-        remember(root, &binary_id, &next);
+        let storage_key = overlay_root.as_deref().unwrap_or(root);
+        remember(storage_key, &binary_id, &next);
         if revision % SNAPSHOT_INTERVAL == 0 {
             write_snapshot(directory, &binary_id, &next);
         }

@@ -718,6 +718,23 @@ impl IndexCache {
             map.insert(binary_id.to_owned(), value);
         }
     }
+
+    /// Evict any cached function or reference indexes scoped to `overlay_root`.
+    pub fn evict_overlay(&self, overlay_root: &Path) {
+        let mut prefixes = vec![format!("{}@", overlay_root.display())];
+        if let Ok(canon) = overlay_root.canonicalize() {
+            let canon_prefix = format!("{}@", canon.display());
+            if !prefixes.contains(&canon_prefix) {
+                prefixes.push(canon_prefix);
+            }
+        }
+        if let Ok(mut functions) = self.functions.lock() {
+            functions.retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
+        }
+        if let Ok(mut references) = self.references.lock() {
+            references.retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
+        }
+    }
 }
 
 /// A function index build running on a thread of its own in this process.
@@ -777,10 +794,12 @@ fn index_builds() -> &'static Mutex<HashMap<(PathBuf, String), Arc<IndexBuild>>>
 /// `root` on a thread of its own. A caller can wait for the build to be
 /// published without taking a worker: the build needs none of its own.
 pub fn index_build_running(root: &Path, binary_id: &str) -> bool {
+    let idx_root =
+        crate::overlay::effective_index_root(root, binary_id).unwrap_or_else(|_| root.to_path_buf());
     index_builds()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains_key(&(root.to_path_buf(), binary_id.to_owned()))
+        .contains_key(&(idx_root, binary_id.to_owned()))
 }
 
 /// The running build of this binary's function index, or a new one started
@@ -792,7 +811,9 @@ fn background_index_build(
     snapshot: &Path,
     image: Arc<Image>,
 ) -> Option<Arc<IndexBuild>> {
-    let key = (root.to_path_buf(), binary_id.to_owned());
+    let idx_root =
+        crate::overlay::effective_index_root(root, binary_id).unwrap_or_else(|_| root.to_path_buf());
+    let key = (idx_root.clone(), binary_id.to_owned());
     let mut builds = index_builds()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -806,6 +827,7 @@ fn background_index_build(
         outcome: Mutex::new(None),
         finished: std::sync::Condvar::new(),
     });
+    let binding = crate::overlay::current();
     let (shared, root, binary_id, snapshot) = (
         build.clone(),
         root.to_path_buf(),
@@ -816,7 +838,9 @@ fn background_index_build(
         .name("zword-function-index".to_owned())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                function_index::build(&root, &binary_id, &snapshot, &image).map(Arc::new)
+                crate::overlay::with_binding(binding, || {
+                    function_index::build(&root, &binary_id, &snapshot, &image).map(Arc::new)
+                })
             }))
             .map_err(|panic| {
                 let message = panic
@@ -835,7 +859,7 @@ fn background_index_build(
             index_builds()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .remove(&(root, binary_id));
+                .remove(&(idx_root, binary_id));
             *shared
                 .outcome
                 .lock()
@@ -1182,15 +1206,25 @@ impl<'a> Session<'a> {
         self.worked.get() && self.budget.spent()
     }
 
+    fn index_cache_key(&self) -> Result<String> {
+        let idx_root = crate::overlay::effective_index_root(self.root, self.binary_id)?;
+        if idx_root == self.root {
+            Ok(self.binary_id.to_owned())
+        } else {
+            Ok(format!("{}@{}", idx_root.display(), self.binary_id))
+        }
+    }
+
     /// The function index: cached, loaded, or built from the image.
     pub(crate) fn functions(&self, done: usize, total: usize) -> Stage<Arc<FunctionIndex>> {
         if let Some(index) = self.loaded.get() {
             return Ok(Ok(index.clone()));
         }
+        let cache_key = self.index_cache_key()?;
         // A kept index is reused while the user's function definitions are
         // the ones it was built with (another process may have changed them).
         if let Some(cache) = self.cache
-            && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && let Some(index) = IndexCache::get(&cache.functions, &cache_key)
             && function_index::definitions_current(self.root, self.binary_id, &index.header)?
         {
             return Ok(Ok(index));
@@ -1257,7 +1291,7 @@ impl<'a> Session<'a> {
             }
         };
         if let Some(cache) = self.cache {
-            IndexCache::put(&cache.functions, self.binary_id, index.clone());
+            IndexCache::put(&cache.functions, &cache_key, index.clone());
         }
         Ok(Ok(index))
     }
@@ -1271,6 +1305,12 @@ impl<'a> Session<'a> {
             && let Ok(mut functions) = cache.functions.lock()
         {
             functions.remove(self.binary_id);
+            if let Some(ov) = crate::overlay::overlay_for(self.root) {
+                functions.remove(&format!("{}@{}", ov.display(), self.binary_id));
+                if let Ok(canon) = ov.canonicalize() {
+                    functions.remove(&format!("{}@{}", canon.display(), self.binary_id));
+                }
+            }
         }
     }
 
@@ -1285,8 +1325,9 @@ impl<'a> Session<'a> {
         if self.opened.get().is_some() || self.loaded.get().is_some() {
             return Ok(None);
         }
+        let cache_key = self.index_cache_key()?;
         if let Some(cache) = self.cache
-            && IndexCache::get(&cache.functions, self.binary_id).is_some()
+            && IndexCache::get(&cache.functions, &cache_key).is_some()
         {
             return Ok(None);
         }
@@ -1295,7 +1336,7 @@ impl<'a> Session<'a> {
         {
             let index = Arc::new(index);
             if let Some(cache) = self.cache {
-                IndexCache::put(&cache.functions, self.binary_id, index.clone());
+                IndexCache::put(&cache.functions, &cache_key, index.clone());
             }
             let _ = self.loaded.set(index);
             return Ok(None);
@@ -1331,8 +1372,9 @@ impl<'a> Session<'a> {
         total: usize,
         known: &dyn Fn(Option<&PartialRows>) -> Value,
     ) -> Stage<Arc<QuickRefs>> {
+        let cache_key = self.index_cache_key()?;
         if let Some(cache) = self.cache
-            && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
+            && let Some(refs) = IndexCache::get(&cache.references, &cache_key)
             && refs.header.function_index_id == index.index_id()
         {
             return Ok(Ok(refs));
@@ -1387,7 +1429,7 @@ impl<'a> Session<'a> {
         };
         let refs = Arc::new(refs);
         if let Some(cache) = self.cache {
-            IndexCache::put(&cache.references, self.binary_id, refs.clone());
+            IndexCache::put(&cache.references, &cache_key, refs.clone());
         }
         Ok(Ok(refs))
     }
@@ -10746,8 +10788,10 @@ impl Session<'_> {
         if let Some(index) = self.loaded.get() {
             return Ok(Some(index.clone()));
         }
+        let cache_key = self.index_cache_key()?;
         if let Some(cache) = self.cache
-            && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && let Some(index) = IndexCache::get(&cache.functions, &cache_key)
+            && function_index::definitions_current(self.root, self.binary_id, &index.header)?
         {
             return Ok(Some(index));
         }
@@ -10755,7 +10799,7 @@ impl Session<'_> {
             function_index::Stored::Ready(index) => {
                 let index = Arc::new(index);
                 if let Some(cache) = self.cache {
-                    IndexCache::put(&cache.functions, self.binary_id, index.clone());
+                    IndexCache::put(&cache.functions, &cache_key, index.clone());
                 }
                 Ok(Some(index))
             }
@@ -10769,12 +10813,13 @@ impl Session<'_> {
     /// the function index, otherwise `not_ready`. Each index summary carries
     /// its `completeness`.
     pub fn preparation_state(&self) -> Result<Value> {
+        let cache_key = self.index_cache_key()?;
         let building = index_build_running(self.root, self.binary_id);
         let functions = self.stored_function_index()?;
         let references = match &functions {
             Some(index) => match self
                 .cache
-                .and_then(|cache| IndexCache::get(&cache.references, self.binary_id))
+                .and_then(|cache| IndexCache::get(&cache.references, &cache_key))
                 .filter(|refs| refs.header.function_index_id == index.index_id())
             {
                 Some(refs) => Some(refs),

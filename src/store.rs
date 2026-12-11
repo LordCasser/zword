@@ -1100,7 +1100,7 @@ pub(crate) fn snapshot_input_from_file(
 
 /// Return whether this copy published a new stored file. A matching verified
 /// object may be reused after the copy is hashed, without a second prehash.
-pub(crate) fn snapshot_input_from_file_with_status(
+pub fn snapshot_input_from_file_with_status(
     source: &Path,
     input: File,
     root: &Path,
@@ -2024,7 +2024,7 @@ pub(crate) fn sync_store_root_parent(root: &Path) -> Result<()> {
 ///
 /// Windows creation inherits the parent access list. Writable store
 /// directories are separately admitted or protected before payload bytes.
-pub(crate) fn private_directory_builder(recursive: bool) -> fs::DirBuilder {
+pub fn private_directory_builder(recursive: bool) -> fs::DirBuilder {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
     #[cfg(unix)]
@@ -2039,7 +2039,7 @@ pub(crate) fn private_directory_builder(recursive: bool) -> fs::DirBuilder {
 /// on Unix; on Windows an access list of the user, SYSTEM and
 /// Administrators that inherits nothing from the parent. Fails when the
 /// name exists, like `create_dir`.
-pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+pub fn create_private_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         crate::windows_path_trust::windows_profile::create_private_directory(path)
@@ -2053,7 +2053,7 @@ pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 /// [`create_private_directory`] for a directory that may exist, with its
 /// missing parents. On Windows the parents inherit as usual: only the
 /// directory named is Zword's own.
-pub(crate) fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
+pub fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         if path.is_dir() {
@@ -2079,7 +2079,7 @@ pub(crate) fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
 /// Options that create a new file of a store, never an existing name and
 /// never through a link in the last component, readable and writable by the
 /// user only on Unix (0600). See [`private_directory_builder`] for Windows.
-pub(crate) fn private_file_options() -> OpenOptions {
+pub fn private_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2228,6 +2228,20 @@ static CHECKED_DIRECTORIES: std::sync::Mutex<Option<std::collections::HashSet<Pa
     std::sync::Mutex::new(None);
 const MAX_CHECKED_DIRECTORIES: usize = 4096;
 
+pub(crate) fn forget_checked_directories_under(prefix: &Path) {
+    let canon = prefix.canonicalize().ok();
+    if let Ok(mut guard) = CHECKED_DIRECTORIES.lock()
+        && let Some(ref mut set) = *guard
+    {
+        set.retain(|path| {
+            !path.starts_with(prefix)
+                && canon
+                    .as_ref()
+                    .is_none_or(|resolved| !path.starts_with(resolved))
+        });
+    }
+}
+
 /// Create the directory `leaf` below `root` for a writer, with every missing
 /// directory on the way, and refuse to pass through a symbolic link, a
 /// junction or any other reparse point, or a non-directory, at any level
@@ -2365,7 +2379,7 @@ pub(crate) fn ensure_function_directory(dir: &Path, leaf: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn object_directory(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
+pub fn object_directory(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
     store_directory(root, &["objects", &binary_id[..2], binary_id], create)
 }
 
@@ -2773,7 +2787,7 @@ pub(crate) fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<
 /// A binary ID has one spelling: 64 lowercase hexadecimal digits, as every
 /// writer produces it. Upper case would name the same directory on a
 /// case-insensitive file system and then fail every identity check inside.
-pub(crate) fn validate_binary_id(binary_id: &str) -> Result<()> {
+pub fn validate_binary_id(binary_id: &str) -> Result<()> {
     if binary_id.len() != 64
         || !binary_id
             .bytes()

@@ -198,6 +198,7 @@ mod nav_format;
 pub mod objc;
 pub mod objc_types;
 pub mod onecall;
+pub mod overlay;
 pub mod pbzx;
 pub mod pbzx_xz;
 pub mod pe_header;

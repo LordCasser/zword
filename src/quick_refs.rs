@@ -858,7 +858,8 @@ thread_local! {
 /// Load the published index if it exists, verifies, and was built for this
 /// function index.
 pub fn load(root: &Path, binary_id: &str, function_index_id: &str) -> Result<Stored> {
-    let Ok(directory) = directory(root, binary_id, false) else {
+    let idx_root = crate::overlay::effective_index_root(root, binary_id)?;
+    let Ok(directory) = directory(&idx_root, binary_id, false) else {
         return Ok(Stored::Absent);
     };
     let path = directory.join(FILE_NAME);
@@ -869,7 +870,7 @@ pub fn load(root: &Path, binary_id: &str, function_index_id: &str) -> Result<Sto
                 hook(&path, opened);
             }
         });
-        crate::store::trust::admit_local_cached_file(root, &path, opened)
+        crate::store::trust::admit_local_cached_file(&idx_root, &path, opened)
     });
     let read = match read {
         Err(error) if error.is::<crate::store::trust::UnsafeLocalCache>() => {
@@ -2526,11 +2527,15 @@ pub fn build(
     deadline: Option<Instant>,
     progress: &dyn Fn(f64),
 ) -> Result<BuildOutcome> {
-    let directory = directory(root, binary_id, true)?;
+    let idx_root = crate::overlay::effective_index_root(root, binary_id)?;
+    if idx_root != root {
+        crate::store::trust::prepare_scratch_root(&idx_root)?;
+    }
+    let directory = directory(&idx_root, binary_id, true)?;
     let function_count = index.len();
     let isa = InstructionSet::for_image(image);
     let (mut next, mut rows, mut lengths, mut coverage) =
-        match load_partial(root, &directory, binary_id, index.index_id()) {
+        match load_partial(&idx_root, &directory, binary_id, index.index_id()) {
             Some((header, rows, lengths)) if header.coverage.function_count == function_count => {
                 (header.next_function, rows, lengths, header.coverage)
             }

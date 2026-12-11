@@ -421,6 +421,15 @@ pub fn stored_sets(root: &Path) -> Result<(Vec<Arc<LoadedSet>>, Vec<String>)> {
 // ---- applied matches ----
 
 fn applied_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBuf>> {
+    applied_directory_in(root, root, binary_id, create)
+}
+
+fn applied_directory_in(
+    storage_root: &Path,
+    object_root: &Path,
+    binary_id: &str,
+    create: bool,
+) -> Result<Option<PathBuf>> {
     store::validate_binary_id(binary_id)?;
     let binary_id = binary_id.to_ascii_lowercase();
     let names = [
@@ -431,29 +440,38 @@ fn applied_directory(root: &Path, binary_id: &str, create: bool) -> Result<Optio
         "v1",
     ];
     if !create {
-        let mut path = root.to_owned();
+        let mut path = storage_root.to_owned();
         for name in names {
             path.push(name);
         }
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                admit_existing_parent(root, &path)?;
+                admit_existing_parent(storage_root, &path)?;
                 return Ok(None);
             }
             Err(error) => return Err(error).context("opening the applied signatures"),
             Ok(_) => {}
         }
-        let path = store::store_directory(root, &names, false)?;
-        trust::admit_local_cached_directory(root, &path)?;
+        let path = store::store_directory(storage_root, &names, false)?;
+        trust::admit_local_cached_directory(storage_root, &path)?;
         return Ok(Some(path));
     }
-    let object = store::object_directory(root, &binary_id, false)
+    let object = store::object_directory(object_root, &binary_id, false)
         .ok()
         .with_context(|| format!("binary {binary_id} is not in this store: import it first"))?;
     ensure!(object.is_dir(), "binary {binary_id} is not in this store");
-    let directory = store::store_directory(root, &names, true)?;
-    ensure_children(root, &directory)?;
+    let directory = store::store_directory(storage_root, &names, true)?;
+    ensure_children(storage_root, &directory)?;
     Ok(Some(directory))
+}
+
+pub(crate) fn forget_root(storage_root: &Path) {
+    let canon = storage_root.canonicalize().ok();
+    if let Ok(mut map) = applied_cache().lock() {
+        map.retain(|(root, _), _| {
+            root != storage_root && canon.as_ref().is_none_or(|resolved| root != resolved)
+        });
+    }
 }
 
 fn revisions(directory: &Path) -> Result<Vec<u64>> {
@@ -510,6 +528,11 @@ fn applied_cache() -> &'static AppliedCache {
 
 /// The current revision of a binary's applied matches: 0 when none.
 pub fn revision(root: &Path, binary_id: &str) -> Result<u64> {
+    if let Some(ov) = crate::overlay::overlay_for(root)
+        && let Some(ov_dir) = applied_directory_in(&ov, root, binary_id, false)?
+    {
+        return Ok(revisions(&ov_dir)?.last().copied().unwrap_or(0));
+    }
     let Some(directory) = applied_directory(root, binary_id, false)? else {
         return Ok(0);
     };
@@ -519,16 +542,23 @@ pub fn revision(root: &Path, binary_id: &str) -> Result<u64> {
 /// The binary's current applied matches, `None` when it has none.
 pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
     let binary_id = binary_id.to_ascii_lowercase();
-    let Some(directory) = applied_directory(root, &binary_id, false)? else {
-        return Ok(None);
+    let (storage_root, directory) = if let Some(ov) = crate::overlay::overlay_for(root)
+        && let Some(ov_dir) = applied_directory_in(&ov, root, &binary_id, false)?
+    {
+        (ov, ov_dir)
+    } else {
+        let Some(directory) = applied_directory(root, &binary_id, false)? else {
+            return Ok(None);
+        };
+        (root.to_path_buf(), directory)
     };
     let Some(&current) = revisions(&directory)?.last() else {
         return Ok(None);
     };
     let path = directory.join(format!("rev-{current}.json"));
     let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-    trust::admit_local_cached_file(root, &path, &file)?;
-    let key = (root.to_owned(), binary_id.clone());
+    trust::admit_local_cached_file(&storage_root, &path, &file)?;
+    let key = (storage_root, binary_id.clone());
     if let Some(known) = applied_cache()
         .lock()
         .ok()
@@ -565,7 +595,14 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Option<Arc<Applied>>> {
 /// Publish `doc` as the next revision. Its `revision` field is set here.
 pub fn save(root: &Path, binary_id: &str, mut doc: AppliedDoc) -> Result<u64> {
     let binary_id = binary_id.to_ascii_lowercase();
-    let directory = applied_directory(root, &binary_id, true)?.expect("created");
+    let (storage_root, directory) = if let Some(ov) = crate::overlay::overlay_for(root) {
+        trust::prepare_scratch_root(&ov)?;
+        let dir = applied_directory_in(&ov, root, &binary_id, true)?.expect("created");
+        (ov, dir)
+    } else {
+        let dir = applied_directory(root, &binary_id, true)?.expect("created");
+        (root.to_path_buf(), dir)
+    };
     for _ in 0..64 {
         let next = revisions(&directory)?.last().copied().unwrap_or(0) + 1;
         doc.revision = next;
@@ -576,7 +613,7 @@ pub fn save(root: &Path, binary_id: &str, mut doc: AppliedDoc) -> Result<u64> {
             "the applied matches exceed {MAX_APPLIED_BYTES} bytes"
         );
         let target = directory.join(format!("rev-{next}.json"));
-        if publish(root, &directory, &target, &framed(&body))? {
+        if publish(&storage_root, &directory, &target, &framed(&body))? {
             // Older revisions beyond the kept ones are removed; a reader
             // that listed one before keeps reading the current one.
             if let Ok(all) = revisions(&directory) {
