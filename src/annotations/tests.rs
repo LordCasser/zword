@@ -607,3 +607,59 @@ fn keys_and_structure_values_an_export_prints_are_plain_when_written() {
     assert!(validate_value("interop.struct", &json!({"kind": "x\ny"})).is_ok());
     assert_eq!(fresh(root, &binary_id).len(), 4);
 }
+
+#[test]
+fn history_accepts_full_entry_selectors_and_rejects_conflicts() {
+    let (scratch, binary_id) = store("annot-history-full");
+    let root = &scratch.0;
+    apply(
+        root,
+        &binary_id,
+        &[Edit::set(FUNCTION_NAME, "0x401000", json!("entry_v1"))],
+        &WriteOptions::default(),
+    )
+    .unwrap();
+    apply(
+        root,
+        &binary_id,
+        &[Edit::set(FUNCTION_NAME, "0x401000", json!("entry_v2"))],
+        &WriteOptions::default(),
+    )
+    .unwrap();
+
+    // Passing kind + key + address together (verbatim fields from a listed entry) succeeds.
+    let both = tools::list(
+        root,
+        &binary_id,
+        &tools::Listing {
+            history: true,
+            kind: Some("function_name".to_owned()),
+            key: Some("0x00401000".to_owned()),
+            address: Some("0x401000".to_owned()),
+            limit: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(both["status"], "complete", "{both}");
+    assert_eq!(both["history"].as_array().unwrap().len(), 2, "{both}");
+
+    // Conflicting key and address must fail explicitly instead of silently picking one.
+    let conflict = tools::list(
+        root,
+        &binary_id,
+        &tools::Listing {
+            history: true,
+            kind: Some("function_name".to_owned()),
+            key: Some("0x401000".to_owned()),
+            address: Some("0x402000".to_owned()),
+            limit: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        conflict.to_string().contains("conflicting history selectors"),
+        "{conflict}"
+    );
+}

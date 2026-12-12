@@ -581,9 +581,43 @@ fn history(root: &Path, binary_id: &str, newest: u64, listing: &Listing) -> Resu
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("history needs kind and address or key"))?;
     let key = match (&listing.key, &listing.address) {
-        (Some(key), None) => key.clone(),
+        (Some(raw_key), None) => {
+            if ADDRESS_KINDS.contains(&kind) {
+                parse_address(raw_key)
+                    .map(address_key)
+                    .unwrap_or_else(|_| raw_key.clone())
+            } else {
+                raw_key.clone()
+            }
+        }
         (None, Some(address)) if ADDRESS_KINDS.contains(&kind) => {
             address_key(parse_address(address)?)
+        }
+        (Some(raw_key), Some(address)) => {
+            let addr_u64 = parse_address(address)?;
+            let canonical_addr = address_key(addr_u64);
+            if ADDRESS_KINDS.contains(&kind) {
+                let canonical_key = parse_address(raw_key).map(address_key)?;
+                ensure!(
+                    canonical_key == canonical_addr,
+                    "conflicting history selectors: key '{raw_key}' and address '{address}' refer to different addresses"
+                );
+                canonical_addr
+            } else if kind == VARIABLE_NAME {
+                let (entry_addr, _) = parse_variable_key(raw_key)
+                    .ok_or_else(|| anyhow::anyhow!("variable_name key must have form 0x<entry>/<identifier>"))?;
+                ensure!(
+                    entry_addr == addr_u64,
+                    "conflicting history selectors: variable_name key '{raw_key}' does not belong to address '{address}'"
+                );
+                raw_key.clone()
+            } else {
+                ensure!(
+                    raw_key == address || raw_key == &canonical_addr,
+                    "conflicting history selectors: kind '{kind}' uses key '{raw_key}', which conflicts with address '{address}'"
+                );
+                raw_key.clone()
+            }
         }
         _ => bail!(
             "history needs kind and address or key (for variable_name the key 0x<entry>/<identifier>)"
